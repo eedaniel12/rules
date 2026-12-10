@@ -3,7 +3,7 @@
 # Source (Mastercard): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/mastercard.yaml
 # Source (UnionPay): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/unionpay.yaml
 # Source (Apple-PKI): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-pki@cn.yaml
-# Source (ApplePay): Clash_Rule/ApplePay.yaml
+# Source (ApplePay): clash/ApplePay.yaml
 # ========== Visa ==========
 DOMAIN-SUFFIX,dnsvisa.com
 DOMAIN-SUFFIX,financialsoccer.ca
