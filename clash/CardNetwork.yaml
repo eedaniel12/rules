@@ -3,7 +3,7 @@
 # Source (Mastercard): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/mastercard.yaml
 # Source (UnionPay): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/unionpay.yaml
 # Source (Apple-PKI): https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-pki@cn.yaml
-# Source (ApplePay): clash/ApplePay.yaml
+# Source (ApplePay): https://developer.apple.com/documentation/applepayontheweb/setting-up-your-server.md; https://developer.apple.com/documentation/applepayontheweb/loading-the-latest-version-of-apple-pay-js.md
 payload:
   # ========== Visa ==========
   - DOMAIN-SUFFIX,dnsvisa.com
