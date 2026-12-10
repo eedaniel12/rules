@@ -1,0 +1,272 @@
+name: Sync BankCN Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 08:43 Asia/Taipei (00:43 UTC); before ApplePay/CardNetwork.
+    - cron: '43 0 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-bankcn-rules
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Sync BankCN rules (including manual domains)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import time
+          import urllib.request
+          from pathlib import Path
+          
+          SOURCE_URL = 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-bank-cn.yaml'
+          CLASH_PATH = Path('clash/BankCN.yaml')
+          LOON_PATH = Path('loon/BankCN.list')
+          MAX_BYTES = 256 * 1024
+          MIN_RULES = 30
+          ALLOWED_TYPES = {'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD'}
+          DOMAIN_RE = re.compile(
+              r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+'
+              r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+          )
+          ITEM_RE = re.compile(r'^\s+-\s+(.+?)\s*$')
+          
+          # ===== 手动添加域名（只需修改这里）=====
+          # 第一层：品牌；第二层：规则。支持 DOMAIN:、DOMAIN-SUFFIX:、DOMAIN-KEYWORD:。
+          # 纯域名默认 DOMAIN-SUFFIX。example.com 只是占位，请替换为实际银行域名。
+          # Clash 与 Loon 均仅使用品牌分组注释，不在规则行尾追加注释。
+          MANUAL_DOMAINS = {
+              '中国银行': [
+                  'DOMAIN:enrichgw.10010.com',
+                  'DOMAIN-SUFFIX:boc.cn',
+                  'DOMAIN-SUFFIX:wosms.cn',
+              ],
+              '中银香港': [
+                  'DOMAIN-SUFFIX:bochk.com',
+                  'DOMAIN-SUFFIX:etnet.com.hk',
+                  'DOMAIN-SUFFIX:etdsinfo.com',
+              ],
+              '中国工商银行': [
+                  'DOMAIN-SUFFIX:icbc.com.cn',
+              ],
+              '中国工商银行亚洲': [
+                  'DOMAIN:ncb-edu.archforce.cn',
+                  'DOMAIN-SUFFIX:icbcasia.com',
+                  'DOMAIN-SUFFIX:ncb.com.hk',
+                  'DOMAIN-SUFFIX:ncbinfo.com',
+              ],
+              '中信银行国际': [
+                  'DOMAIN:mpc2-prod-25-is5qnl632q-wl.a.run.app',
+                  'DOMAIN-SUFFIX:cncbinternational.com',
+              ],
+          }
+          # ===== 手动添加域名结束 =====
+          
+          def valid(rule_type, value):
+              if rule_type == 'DOMAIN-KEYWORD':
+                  return re.fullmatch(r'[a-z0-9_.-]+', value) is not None
+              return DOMAIN_RE.fullmatch(value) is not None
+          
+          def download():
+              request = urllib.request.Request(
+                  SOURCE_URL,
+                  headers={'User-Agent': 'BankCN-Rule-Sync/1.0', 'Accept': 'text/plain'},
+              )
+              last_error = None
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=25) as response:
+                          raw = response.read(MAX_BYTES + 1)
+                      if len(raw) > MAX_BYTES:
+                          raise ValueError('Upstream file exceeds allowed size')
+                      return raw.decode('utf-8-sig')
+                  except (OSError, UnicodeError) as exc:
+                      last_error = exc
+                      if attempt < 2:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f'Unable to fetch BankCN source: {last_error}')
+          
+          def parse_upstream(source, min_rules=MIN_RULES):
+              if not isinstance(source, str) or len(source.encode('utf-8')) > MAX_BYTES or '\x00' in source:
+                  raise ValueError('Invalid or oversized upstream content')
+              lines = source.replace('\r\n', '\n').replace('\r', '\n').lstrip('\ufeff').splitlines()
+              first = next((i for i, line in enumerate(lines)
+                            if line.strip() and not line.lstrip().startswith('#')), None)
+              if first is None or lines[first].strip() != 'payload:':
+                  raise ValueError('Source is not a MetaCubeX payload YAML')
+              rules, seen = [], set()
+              for number, line in enumerate(lines[first + 1:], first + 2):
+                  if not line.strip() or line.lstrip().startswith('#'):
+                      continue
+                  match = ITEM_RE.fullmatch(line)
+                  if not match:
+                      raise ValueError(f'Unsupported YAML at line {number}: {line!r}')
+                  item = match.group(1).strip()
+                  if len(item) >= 2 and item[0] == item[-1] and item[0] in "'\"":
+                      item = item[1:-1]
+                  if item.startswith('+.'):
+                      rule_type, value = 'DOMAIN-SUFFIX', item[2:].lower()
+                  elif item.startswith('full:'):
+                      rule_type, value = 'DOMAIN', item[5:].lower()
+                  elif item.startswith('keyword:'):
+                      rule_type, value = 'DOMAIN-KEYWORD', item[8:].lower()
+                  else:
+                      rule_type, value = 'DOMAIN', item.lower()
+                  if not valid(rule_type, value):
+                      raise ValueError(f'Unsupported source rule at line {number}: {item!r}')
+                  rule = f'{rule_type},{value}'
+                  if rule not in seen:
+                      rules.append(rule)
+                      seen.add(rule)
+              if len(rules) < min_rules:
+                  raise ValueError(f'Only {len(rules)} upstream rules, expected >= {min_rules}')
+              return rules
+          
+          def parse_manual(groups, upstream_rules):
+              if not isinstance(groups, dict):
+                  raise ValueError('Manual domains must be brand-to-list dictionary')
+              seen, manual = set(), []
+              for brand, entries in groups.items():
+                  if (not isinstance(brand, str) or not brand.strip()
+                          or any(ch in brand for ch in '\r\n#')):
+                      raise ValueError(f'Invalid brand: {brand!r}')
+                  if not isinstance(entries, (list, tuple)):
+                      raise ValueError(f'Manual rules for {brand!r} must be a list')
+                  for entry in entries:
+                      if not isinstance(entry, str):
+                          raise ValueError(f'Invalid manual rule: {entry!r}')
+                      entry = entry.strip()
+                      if ':' in entry:
+                          rule_type, value = entry.split(':', 1)
+                          rule_type, value = rule_type.strip().upper(), value.strip().lower()
+                      else:
+                          rule_type, value = 'DOMAIN-SUFFIX', entry.lower()
+                      if rule_type not in ALLOWED_TYPES or not valid(rule_type, value):
+                          raise ValueError(f'Invalid manual rule for {brand}: {entry!r}')
+                      rule = f'{rule_type},{value}'
+                      if rule in seen:
+                          raise ValueError(f'Duplicate manual rule: {entry!r}')
+                      seen.add(rule)
+                      if rule in upstream_rules:
+                          print(f'Skipping upstream duplicate: {rule} ({brand})')
+                      else:
+                          manual.append((brand, rule))
+              return manual
+          
+          def render(source, groups=MANUAL_DOMAINS, min_rules=MIN_RULES):
+              upstream = parse_upstream(source, min_rules)
+              manual = parse_manual(groups, set(upstream))
+              header = [
+                  '# Generated by .github/workflows/sync-bankcn-rules.yml; do not edit manually.',
+                  f'# Source: {SOURCE_URL}',
+              ]
+              clash = header + ['payload:', '  # ========== MetaCubeX category-bank-cn ==========']
+              loon = header + ['# ========== MetaCubeX category-bank-cn ==========']
+              for rule in upstream:
+                  clash.append('  - ' + rule)
+                  loon.append(rule)
+              clash += ['', '  # ========== 手动添加域名 ==========']
+              loon += ['', '# ========== 手动添加域名 ==========']
+              last_brand = None
+              for brand, rule in manual:
+                  if brand != last_brand:
+                      clash.append(f'  # {brand}')
+                      loon.append(f'# {brand}')
+                      last_brand = brand
+                  clash.append(f'  - {rule}')
+                  loon.append(rule)
+              clash_text, loon_text = '\n'.join(clash) + '\n', '\n'.join(loon) + '\n'
+              expected = len(upstream) + len(manual)
+              if sum(s.startswith('  - ') for s in clash_text.splitlines()) != expected:
+                  raise AssertionError('Clash rule count mismatch')
+              if sum(s.startswith(tuple(t + ',' for t in ALLOWED_TYPES))
+                     for s in loon_text.splitlines()) != expected:
+                  raise AssertionError('Loon rule count mismatch')
+              return clash_text, loon_text, len(upstream), len(manual)
+          
+          # 内置离线回归测试；不依赖额外的脚本或测试目录。
+          fixture = ('payload:\n  - +.abchina.com\n  - full:secure.example.cn\n'
+                     '  - keyword:banktoken\n  - exact.example.cn\n')
+          clash, loon, source_count, manual_count = render(
+              fixture, {'Example Bank': ['DOMAIN-SUFFIX:example.com']}, 4
+          )
+          assert (source_count, manual_count) == (4, 1)
+          assert '  - DOMAIN-SUFFIX,abchina.com\n' in clash
+          assert '  - DOMAIN,secure.example.cn\n' in clash
+          assert '  - DOMAIN-KEYWORD,banktoken\n' in clash
+          assert '  - DOMAIN,exact.example.cn\n' in clash
+          assert '  # Example Bank\n  - DOMAIN-SUFFIX,example.com\n' in clash
+          assert 'DOMAIN-SUFFIX,example.com\n' in loon
+          assert render(fixture, {'Example Bank': ['DOMAIN-SUFFIX:abchina.com']}, 4)[3] == 0
+          assert render(fixture, {'Example Bank': ['DOMAIN:example.com',
+                                                 'DOMAIN-SUFFIX:example.com',
+                                                 'DOMAIN-KEYWORD:example']}, 4)[3] == 3
+          assert render(fixture, {'Example Bank': ['plain.example.com']}, 4)[3] == 1
+          for invalid_source in (
+              '<html>502 Bad Gateway</html>',
+              'payload:\n  - +.abchina.com\n  - *.unsupported.cn\n',
+              'payload:\n  - +.abchina.com\n  unsupported: data\n',
+          ):
+              try:
+                  render(invalid_source, {}, 1)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid upstream source accepted')
+          for invalid_manual in (
+              ['DOMAIN:bad..example.com'], ['DOMAIN-KEYWORD:'],
+              ['DOMAIN-CIDR:192.0.2.0/24'],
+              ['DOMAIN:example.com', 'DOMAIN:example.com'],
+          ):
+              try:
+                  render(fixture, {'Example Bank': invalid_manual}, 4)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid manual rules accepted')
+          print('Embedded offline regression checks passed.')
+          
+          clash_text, loon_text, source_count, manual_count = render(download())
+          CLASH_PATH.parent.mkdir(parents=True, exist_ok=True)
+          LOON_PATH.parent.mkdir(parents=True, exist_ok=True)
+          CLASH_PATH.write_text(clash_text, encoding='utf-8', newline='\n')
+          LOON_PATH.write_text(loon_text, encoding='utf-8', newline='\n')
+          print(f'Synchronized {source_count} upstream rules and {manual_count} manual rules.')
+          PY
+
+      - name: Commit and push changed BankCN files
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(clash/BankCN.yaml loon/BankCN.list)
+          git diff --check -- "${targets[@]}"
+          git add -- "${targets[@]}"
+          if git diff --cached --quiet; then
+            echo "BankCN rules unchanged; no commit needed."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: sync Mainland China banking rules'
+          git -c rebase.autoStash=true pull --rebase origin main
+          git push origin HEAD:main

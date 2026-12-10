@@ -1,0 +1,204 @@
+payload:
+  # ============================================================
+  # 🏠 本地与保留域名（防止 Fake-IP 干扰局域网与系统）
+  # ============================================================
+  - DOMAIN-SUFFIX,lan
+  - DOMAIN-SUFFIX,local
+  - DOMAIN-SUFFIX,localdomain
+  - DOMAIN-SUFFIX,localhost
+  - DOMAIN-SUFFIX,example
+  - DOMAIN-SUFFIX,test
+  - DOMAIN-SUFFIX,invalid
+  - DOMAIN-SUFFIX,home.arpa
+  - DOMAIN-SUFFIX,home
+  - DOMAIN-SUFFIX,intranet
+  - DOMAIN-SUFFIX,internal
+  - DOMAIN-SUFFIX,corp
+  - DOMAIN-SUFFIX,direct
+  - DOMAIN-SUFFIX,in-addr.arpa
+  - DOMAIN-SUFFIX,ip6.arpa
+
+  # ============================================================
+  # 🌐 mDNS / DNS-SD / 智能家居发现域（局域网设备）
+  # ============================================================
+  - DOMAIN-SUFFIX,_dns-sd._udp.local
+  - DOMAIN-SUFFIX,_services._dns-sd._udp.local
+  - DOMAIN-SUFFIX,_airplay._tcp.local
+  - DOMAIN-SUFFIX,_raop._tcp.local
+  - DOMAIN-SUFFIX,_ipp._tcp.local
+  - DOMAIN-SUFFIX,_printer._tcp.local
+  - DOMAIN-SUFFIX,_hap._tcp.local
+  - DOMAIN-SUFFIX,_hap._udp.local
+  - DOMAIN-SUFFIX,_googlecast._tcp.local
+  - DOMAIN-SUFFIX,_miio._udp.local
+  - DOMAIN-SUFFIX,_esphome._tcp.local
+  - DOMAIN-SUFFIX,_ewelink._tcp.local
+  - DOMAIN-SUFFIX,_matter._tcp.local
+  - DOMAIN-SUFFIX,_matter._tcp.default.service.arpa
+  - DOMAIN-SUFFIX,default.service.arpa
+
+  # ============================================================
+  # 📶 路由器 / 网关 / 家用设备域名
+  # ============================================================
+  - DOMAIN-SUFFIX,router.asus.com
+  - DOMAIN-SUFFIX,asusrouter.com
+  - DOMAIN-SUFFIX,routerlogin.net
+  - DOMAIN-SUFFIX,routerlogin.com
+  - DOMAIN-SUFFIX,keenetic.link
+  - DOMAIN-SUFFIX,mercuryrouter.com
+  - DOMAIN-SUFFIX,miwifi.com
+  - DOMAIN-SUFFIX,phicomm.me
+  - DOMAIN-SUFFIX,hiwifi.com
+  - DOMAIN-SUFFIX,peiluyou.com
+  - DOMAIN-SUFFIX,tplinkwifi.net
+  - DOMAIN-SUFFIX,tplogin.cn
+  - DOMAIN-SUFFIX,tendawifi.com
+  - DOMAIN-SUFFIX,my.router
+  - DOMAIN-SUFFIX,homerouter.cpe
+  - DOMAIN-SUFFIX,zte.home
+  - DOMAIN-SUFFIX,wifi.cmcc
+  - DOMAIN-SUFFIX,leike.cc
+  - DOMAIN-SUFFIX,router.ctc
+  - DOMAIN-SUFFIX,linksys.com
+  - DOMAIN-SUFFIX,linksyssmartwifi.com
+
+  # ============================================================
+  # 🧰 系统 / NTP / DNS / IP 检测 / 软件仓库
+  # ============================================================
+  - DOMAIN,api.cloudflare.com
+  - DOMAIN,pypi.org
+  - DOMAIN,registry.npmjs.org
+  - DOMAIN,ddns.oray.com
+  - DOMAIN,ip.3322.net
+  - DOMAIN,myip4.ipip.net
+  - DOMAIN,cloudflare-dns.com
+  - DOMAIN,mobile-api.adguard.org
+  - DOMAIN,proxy.golang.org
+  - DOMAIN-REGEX,^([a-zA-Z0-9-]+\.)*time\d?(\.[a-zA-Z0-9-]+)*\.(com|gov|cn|org)$
+  - DOMAIN-REGEX,^([a-zA-Z0-9-]+\.)*ntp\d?(\.[a-zA-Z0-9-]+)*\.(com|gov|cn|org)$
+  - DOMAIN-REGEX,^([a-zA-Z0-9-]+\.)*(doh|dns)(\.[a-zA-Z0-9-]+)+$
+  - DOMAIN-KEYWORD,msftconnecttest
+  #- DOMAIN-SUFFIX,msftconnecttest.com
+  - DOMAIN-KEYWORD,msftncsi
+  - DOMAIN-KEYWORD,microsoftonline
+  - DOMAIN-SUFFIX,ipv6.microsoft.com
+  - DOMAIN-SUFFIX,playfabapi.com
+  - DOMAIN-SUFFIX,acl4.ssr
+  - DOMAIN-SUFFIX,p.to
+
+  # ============================================================
+  # 🍎 Apple / Aruba / Belkin / 网络设备初始化
+  # ============================================================
+  - DOMAIN,swscan.apple.com
+  - DOMAIN,mesu.apple.com
+  - DOMAIN,swquery.apple.com
+  - DOMAIN,swdownload.apple.com
+  - DOMAIN,swcdn.apple.com
+  - DOMAIN,swdist.apple.com
+  - DOMAIN,time-ios.apple.com
+  - DOMAIN,setmeup.arubanetworks.com
+  - DOMAIN,instant.arubanetworks.com
+  - DOMAIN,heartbeat.belkin.com
+  - DOMAIN,oasisauth.h3c.com
+
+  # ============================================================
+  # 🎵 音乐 / 多媒体服务直连
+  # ============================================================
+  - DOMAIN-SUFFIX,music.163.com
+  - DOMAIN-SUFFIX,126.net
+  - DOMAIN-SUFFIX,musicapi.taihe.com
+  - DOMAIN-SUFFIX,music.taihe.com
+  - DOMAIN-SUFFIX,kuwo.cn
+  - DOMAIN-SUFFIX,joox.com
+  - DOMAIN-SUFFIX,y.qq.com
+  - DOMAIN-SUFFIX,music.tc.qq.com
+  - DOMAIN-SUFFIX,aqqmusic.tc.qq.com
+  - DOMAIN-SUFFIX,qqmusic.qq.com
+  - DOMAIN-SUFFIX,xiami.com
+  - DOMAIN-SUFFIX,music.migu.cn
+  - DOMAIN,songsearch.kugou.com
+  - DOMAIN,trackercdn.kugou.com
+  - DOMAIN,api-jooxtt.sanook.com
+
+  # ============================================================
+  # 🎮 游戏 / 娱乐平台（国内直连、特例）
+  # ============================================================
+  - DOMAIN-SUFFIX,steamcontent.com
+  - DOMAIN-SUFFIX,srv.nintendo.net
+  - DOMAIN-SUFFIX,cdn.nintendo.net
+  - DOMAIN-SUFFIX,stun.playstation.net
+  - DOMAIN-SUFFIX,test.steampowered.com
+  - DOMAIN-SUFFIX,nflxvideo.net
+  - DOMAIN-SUFFIX,square-enix.com
+  - DOMAIN-SUFFIX,finalfantasyxiv.com
+  - DOMAIN-SUFFIX,ffxiv.com
+  - DOMAIN-SUFFIX,ff14.sdo.com
+  - DOMAIN-SUFFIX,battle.net
+  - DOMAIN-SUFFIX,battlenet.com.cn
+  - DOMAIN-SUFFIX,wotgame.cn
+  - DOMAIN-SUFFIX,wggames.cn
+  - DOMAIN-SUFFIX,wowsgame.cn
+  - DOMAIN-SUFFIX,wargaming.net
+  - DOMAIN-SUFFIX,pvp.net
+  - DOMAIN-KEYWORD,capcom
+  - DOMAIN-KEYWORD,monsterhunter
+  - DOMAIN-KEYWORD,cfosspeed
+  - DOMAIN-KEYWORD,xbox
+  - DOMAIN-REGEX,(^|\.)stun\..+
+  - DOMAIN,lens.l.google.com
+  - DOMAIN,stun.l.google.com
+  - DOMAIN,na.b.g-tun.com
+  - DOMAIN,ff.dorado.sdo.com
+  - DOMAIN,shark007.net
+
+  # ============================================================
+  # 🏦 银行 / CDN / 其他直连服务
+  # ============================================================
+  - DOMAIN-SUFFIX,cmbchina.com
+  - DOMAIN-SUFFIX,cmbimg.com
+  - DOMAIN-SUFFIX,sandai.net
+  - DOMAIN-SUFFIX,plex.direct
+  - DOMAIN-SUFFIX,ts.net
+  - DOMAIN-SUFFIX,n0808.com
+  - DOMAIN-SUFFIX,mcdn.bilivideo.cn
+  - DOMAIN-SUFFIX,media.dssott.com
+  - DOMAIN-SUFFIX,market.xiaomi.com
+  - DOMAIN-KEYWORD,spotify
+
+  # ============================================================
+  # 🧱 安全 / 登录检测 / 规则订阅域
+  # ============================================================
+  - DOMAIN-SUFFIX,localhost.ptlogin2.qq.com
+  - DOMAIN-SUFFIX,localhost.sec.qq.com
+  - DOMAIN-REGEX,^localhost\..+\.weixin\.qq\.com$
+  - DOMAIN-SUFFIX,kk-rays.com
+  - DOMAIN,adguardteam.github.io
+  - DOMAIN-SUFFIX,adrules.top
+  - DOMAIN-SUFFIX,anti-ad.net
+  - DOMAIN,local.adguard.org
+  - DOMAIN,static.adtidy.org
+
+  # ============================================================
+  # 📞 Wi-Fi Calling / VoLTE / IMS 相关域
+  # ============================================================
+  - DOMAIN-SUFFIX,3gppnetwork.org
+
+  # ============================================================
+  # 🕹️ 加速器 / 远程控制 / 语音 SDK / DDNS
+  # ============================================================
+  - DOMAIN-SUFFIX,uu.163.com
+  - DOMAIN,ps.res.netease.com
+  - DOMAIN-SUFFIX,oray.com
+  - DOMAIN-SUFFIX,orayimg.com
+  - DOMAIN-SUFFIX,gcloudcs.com
+  - DOMAIN-SUFFIX,gcloudsdk.com
+  - DOMAIN-SUFFIX,dynv6.net
+
+  # ============================================================
+  # Github / Docker
+  # ============================================================
+  - DOMAIN-SUFFIX,ghcr.io
+  - DOMAIN-SUFFIX,github.com
+  - DOMAIN-SUFFIX,githubusercontent.com
+  - DOMAIN-SUFFIX,docker.io
+  - DOMAIN-SUFFIX,docker.com

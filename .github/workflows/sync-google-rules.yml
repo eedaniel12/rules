@@ -1,0 +1,226 @@
+name: Sync Google Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 10:13 Asia/Taipei (02:13 UTC); before Clash-to-Loon and MosDNS.
+    - cron: '13 2 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-google-rules
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Merge Google AI and Google rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress
+          import re
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          SOURCES = (
+              ('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google-gemini.yaml', 'domain'),
+              ('https://raw.githubusercontent.com/Floatingcloud01/clash-rules-antigravity/main/antigravity.yaml', 'classical'),
+          )
+          GOOGLE_SOURCES = (
+              ('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.yaml', 'domain', 100),
+              ('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.yaml', 'domain', 50),
+              ('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/google.yaml', 'ipcidr', 100),
+          )
+          MAX_BYTES = 2 * 1024 * 1024
+          MIN_RULES = 20
+          ALLOWED_TYPES = {'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD'}
+          DOMAIN_RE = re.compile(
+              r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+'
+              r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+          )
+          ITEM_RE = re.compile(r'^\s+-\s+(.+?)\s*$')
+
+          def download(url):
+              req = urllib.request.Request(url, headers={'User-Agent': 'Google-Rule-Sync/1.0'})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=25) as response:
+                          raw = response.read(MAX_BYTES + 1)
+                      if len(raw) > MAX_BYTES:
+                          raise ValueError(f'Oversized source: {url}')
+                      return raw.decode('utf-8-sig')
+                  except (OSError, UnicodeError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(2 ** attempt)
+
+          def parse(source, mode, min_rules=MIN_RULES, allow_tld=False):
+              if len(source.encode('utf-8')) > MAX_BYTES or '\x00' in source:
+                  raise ValueError('Invalid source content')
+              lines = [(n, l) for n, l in enumerate(source.splitlines(), 1)
+                       if l.strip() and not l.lstrip().startswith('#')]
+              if not lines or lines[0][1].strip() != 'payload:':
+                  raise ValueError('Expected payload YAML')
+              rules = set()
+              for n, line in lines[1:]:
+                  match = ITEM_RE.fullmatch(line)
+                  if not match:
+                      raise ValueError(f'Unexpected YAML line {n}: {line!r}')
+                  item = match.group(1).strip()
+                  if len(item) >= 2 and item[0] == item[-1] and item[0] in "'\"":
+                      item = item[1:-1]
+                  if mode == 'ipcidr':
+                      if '/' not in item:
+                          raise ValueError(f'Expected CIDR at line {n}: {item!r}')
+                      network = ipaddress.ip_network(item, strict=True)
+                      kind = 'IP-CIDR6' if network.version == 6 else 'IP-CIDR'
+                      rules.add(f'{kind},{network},no-resolve')
+                      continue
+                  if mode == 'domain':
+                      if item.startswith('+.'):
+                          kind, value = 'DOMAIN-SUFFIX', item[2:]
+                      else:
+                          kind, value = 'DOMAIN', item
+                  else:
+                      parts = item.split(',')
+                      if len(parts) != 2:
+                          raise ValueError(f'Unexpected classical rule at line {n}: {item!r}')
+                      kind, value = parts
+                  kind, value = kind.strip().upper(), value.strip().lower()
+                  valid = (re.fullmatch(r'[a-z0-9_.-]+', value) if kind == 'DOMAIN-KEYWORD'
+                           else DOMAIN_RE.fullmatch(value))
+                  if allow_tld and kind == 'DOMAIN-SUFFIX' and '.' not in value:
+                      valid = re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', value)
+                  if kind not in ALLOWED_TYPES or not valid:
+                      raise ValueError(f'Unsupported rule at line {n}: {item!r}')
+                  rules.add(f'{kind},{value}')
+              if len(rules) < min_rules:
+                  raise ValueError(f'Only {len(rules)} unique rules; expected >= {min_rules}')
+              return rules
+
+          def merge(*sources):
+              rules = set().union(*sources)
+              suffixes = {r.split(',')[1] for r in rules if r.startswith('DOMAIN-SUFFIX,')}
+
+              def covered(domain):
+                  labels = domain.split('.')
+                  return any('.'.join(labels[i:]) in suffixes for i in range(len(labels)))
+
+              # A suffix already covers the exact hostname and its subdomains.
+              return sorted(r for r in rules if not r.startswith('DOMAIN,')
+                            or not covered(r.split(',')[1]))
+
+          def render(rules, sources=SOURCES):
+              header = ['# Generated by .github/workflows/sync-google-rules.yml; do not edit manually.']
+              header += [f'# Source: {url}' for url, *_ in sources]
+              clash = '\n'.join(header + ['payload:'] + ['  - ' + r for r in rules]) + '\n'
+              loon = '\n'.join(header + rules) + '\n'
+              assert [l[4:] for l in clash.splitlines() if l.startswith('  - ')] == rules
+              assert [l for l in loon.splitlines() if not l.startswith('#')] == rules
+              assert len(rules) == len(set(rules))
+              return clash, loon
+
+          # Embedded offline regression tests; no extra dependencies.
+          a = parse("payload:\n  - '+.gemini.google.com'\n  - api.example.com\n  - oauth2.googleapis.com\n", 'domain', 1)
+          b = parse('payload:\n  - DOMAIN-SUFFIX,gemini.google.com\n  - DOMAIN-KEYWORD,Gemini\n  - DOMAIN-KEYWORD,alkalimakersuite\n  - DOMAIN,oauth2.googleapis.com\n  - DOMAIN,sub.gemini.google.com\n  - DOMAIN,api.example.com\n', 'classical', 1)
+          assert merge(a, b) == [
+              'DOMAIN,api.example.com',
+              'DOMAIN,oauth2.googleapis.com',
+              'DOMAIN-KEYWORD,alkalimakersuite',
+              'DOMAIN-KEYWORD,gemini',
+              'DOMAIN-SUFFIX,gemini.google.com',
+          ]
+          assert merge({'DOMAIN,notexample.com', 'DOMAIN-SUFFIX,example.com'}) == ['DOMAIN,notexample.com', 'DOMAIN-SUFFIX,example.com']
+          render(merge(a, b))
+          for bad, mode in [('<html>error</html>', 'domain'), ('payload:\n  - *.example.com\n', 'domain'), ('payload:\n  - IP-CIDR,192.0.2.0/24\n', 'classical'), ('payload:\n', 'classical')]:
+              try:
+                  parse(bad, mode, 1)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid source accepted')
+          assert parse("payload:\n  - +.youtube\n", 'domain', 1, allow_tld=True) == {'DOMAIN-SUFFIX,youtube'}
+          assert parse("payload:\n  - 192.0.2.0/24\n  - 2001:db8::/32\n", 'ipcidr', 1) == {
+              'IP-CIDR,192.0.2.0/24,no-resolve', 'IP-CIDR6,2001:db8::/32,no-resolve'}
+          for bad_ip in ('192.0.2.1/24', '2001:db8::/129', '192.0.2.1'):
+              try:
+                  parse(f'payload:\n  - {bad_ip}\n', 'ipcidr', 1)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid CIDR accepted')
+          print('Embedded offline regression checks passed.')
+
+          # All five downloads and checks must pass before any output is written.
+          inputs = []
+          for url, mode in SOURCES:
+              rules = parse(download(url), mode)
+              print(f'{mode}: {len(rules)} unique upstream rules')
+              inputs.append(rules)
+          combined = set().union(*inputs)
+          rules = merge(*inputs)
+          if len(rules) < MIN_RULES:
+              raise ValueError('Merged ruleset unexpectedly small')
+          for domain in ('antigravity.google', 'gemini.google.com'):
+              if f'DOMAIN-SUFFIX,{domain}' not in rules and f'DOMAIN,{domain}' not in rules:
+                  raise ValueError(f'Missing core domain: {domain}')
+          clash, loon = render(rules)
+          google_inputs = []
+          for url, mode, minimum in GOOGLE_SOURCES:
+              source_rules = parse(download(url), mode, minimum, allow_tld=True)
+              if mode == 'ipcidr' and not all(any(r.startswith(kind + ',') for r in source_rules)
+                                             for kind in ('IP-CIDR', 'IP-CIDR6')):
+                  raise ValueError('Google IP source must contain both address families')
+              print(f'{url}: {len(source_rules)} unique upstream rules')
+              google_inputs.append(source_rules)
+          google_rules = merge(*inputs, *google_inputs)
+          google_clash, google_loon = render(google_rules, SOURCES + GOOGLE_SOURCES)
+          outputs = [
+              (Path('clash/GoogleAI.yaml'), clash),
+              (Path('loon/GoogleAI.list'), loon),
+              (Path('clash/Google.yaml'), google_clash),
+              (Path('loon/Google.list'), google_loon),
+          ]
+          for path, content in outputs:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              tmp = path.with_suffix(path.suffix + '.tmp')
+              tmp.write_text(content, encoding='utf-8', newline='\n')
+              tmp.replace(path)
+          print(f'Removed {len(combined) - len(rules)} covered exact matches; generated {len(rules)} rules.')
+          print(f'Generated {len(google_rules)} Google rules including IPv4 and IPv6 CIDRs.')
+          PY
+
+      - name: Commit and push changed Google rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(clash/GoogleAI.yaml loon/GoogleAI.list clash/Google.yaml loon/Google.list)
+          git diff --check -- "${targets[@]}"
+          git add -- "${targets[@]}"
+          if git diff --cached --quiet; then
+            echo 'Google rules unchanged; no commit needed.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: sync Google rules'
+          git pull --rebase origin main
+          git push origin HEAD:main

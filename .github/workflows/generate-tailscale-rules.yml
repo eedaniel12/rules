@@ -1,0 +1,679 @@
+name: Generate Tailscale Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 08:13 Asia/Taipei (00:13 UTC).
+    - cron: "13 0 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: generate-tailscale-rules
+  cancel-in-progress: false
+
+jobs:
+  generate-rules:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Generate Clash and Loon rules
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from __future__ import annotations
+
+          import ipaddress
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+          from typing import Any
+
+          DERP_MAP_URL = "https://login.tailscale.com/derpmap/default"
+
+          CLASH_OUTPUT = Path("clash/Tailscale.yaml")
+          LOON_OUTPUT = Path("loon/Tailscale.list")
+
+          # 固定添加的域名后缀。
+          # DERP map 中提取出的域名如果属于这些后缀，将不再重复生成 DOMAIN 规则。
+          FIXED_DOMAIN_SUFFIXES = (
+              "tailscale.com",
+              "tailscaled.com",
+              "ts.net",
+          )
+
+          MANUAL_DOMAIN_RULES = [
+              f"DOMAIN-SUFFIX,{suffix}"
+              for suffix in FIXED_DOMAIN_SUFFIXES
+          ]
+
+          MANUAL_NETWORK_RULES = [
+              "IP-CIDR,100.64.0.0/10,no-resolve",
+              "IP-CIDR6,fd7a:115c:a1e0::/48,no-resolve",
+          ]
+
+          MANUAL_PROCESS_RULES = [
+              "PROCESS-NAME,tailscale",
+              "PROCESS-NAME,tailscale.exe",
+              "PROCESS-NAME,tailscaled",
+              "PROCESS-NAME,tailscaled.exe",
+          ]
+
+
+          def fetch_json(
+              url: str,
+              retries: int = 3,
+          ) -> dict[str, Any]:
+              """下载并解析 JSON，失败时进行有限次数重试。"""
+
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/json",
+                      "User-Agent": (
+                          "tailscale-rule-generator/1.0 "
+                          "(+GitHub Actions)"
+                      ),
+                  },
+              )
+
+              last_error: Exception | None = None
+
+              for attempt in range(1, retries + 1):
+                  try:
+                      with urllib.request.urlopen(
+                          request,
+                          timeout=30,
+                      ) as response:
+                          if response.status != 200:
+                              raise RuntimeError(
+                                  f"HTTP status {response.status}"
+                              )
+
+                          payload = json.load(response)
+
+                          if not isinstance(payload, dict):
+                              raise TypeError(
+                                  "DERP map root must be "
+                                  "a JSON object"
+                              )
+
+                          return payload
+
+                  except (
+                      urllib.error.URLError,
+                      TimeoutError,
+                      RuntimeError,
+                      json.JSONDecodeError,
+                  ) as exc:
+                      last_error = exc
+
+                      if attempt < retries:
+                          time.sleep(attempt * 3)
+
+              raise RuntimeError(
+                  "Failed to download DERP map after "
+                  f"{retries} attempts: {last_error}"
+              )
+
+
+          def normalize_hostname(hostname: str) -> str:
+              """规范化域名，便于去重和后缀判断。"""
+
+              return hostname.strip().rstrip(".").lower()
+
+
+          def is_covered_by_fixed_suffix(
+              hostname: str,
+          ) -> bool:
+              """
+              判断域名是否已经被固定的 DOMAIN-SUFFIX 规则覆盖。
+
+              DOMAIN-SUFFIX,tailscale.com 同时覆盖：
+              - tailscale.com
+              - derp1.tailscale.com
+              - example.subdomain.tailscale.com
+
+              但不会误匹配：
+              - nottailscale.com
+              - exampletailscale.com
+              """
+
+              normalized_hostname = normalize_hostname(hostname)
+
+              return any(
+                  normalized_hostname == suffix
+                  or normalized_hostname.endswith(
+                      f".{suffix}"
+                  )
+                  for suffix in FIXED_DOMAIN_SUFFIXES
+              )
+
+
+          def extract_derp_entries(
+              data: dict[str, Any],
+          ) -> tuple[
+              list[str],
+              list[str],
+              list[str],
+              list[str],
+          ]:
+              """
+              从 DERP map 提取节点域名、IPv4 和 IPv6。
+
+              返回：
+              1. 最终保留的 DERP 域名
+              2. DERP IPv4 地址
+              3. DERP IPv6 地址
+              4. 被固定 DOMAIN-SUFFIX 覆盖而排除的域名
+              """
+
+              regions = data.get("Regions")
+
+              if not isinstance(regions, dict) or not regions:
+                  raise ValueError(
+                      "DERP map does not contain a non-empty "
+                      "'Regions' object"
+                  )
+
+              raw_hostnames: set[str] = set()
+              ipv4_addresses: set[str] = set()
+              ipv6_addresses: set[str] = set()
+
+              for region in regions.values():
+                  if not isinstance(region, dict):
+                      continue
+
+                  nodes = region.get("Nodes", [])
+
+                  if not isinstance(nodes, list):
+                      continue
+
+                  for node in nodes:
+                      if not isinstance(node, dict):
+                          continue
+
+                      hostname = node.get("HostName")
+
+                      if (
+                          isinstance(hostname, str)
+                          and hostname.strip()
+                      ):
+                          normalized_hostname = (
+                              normalize_hostname(hostname)
+                          )
+
+                          if normalized_hostname:
+                              raw_hostnames.add(
+                                  normalized_hostname
+                              )
+
+                      for field_name in ("IPv4", "IPv6"):
+                          raw_address = node.get(field_name)
+
+                          if (
+                              not isinstance(raw_address, str)
+                              or not raw_address.strip()
+                          ):
+                              continue
+
+                          try:
+                              address = ipaddress.ip_address(
+                                  raw_address.strip()
+                              )
+                          except ValueError as exc:
+                              raise ValueError(
+                                  "Invalid IP address in DERP map: "
+                                  f"{field_name}={raw_address!r}"
+                              ) from exc
+
+                          if address.version == 4:
+                              ipv4_addresses.add(str(address))
+                          else:
+                              ipv6_addresses.add(str(address))
+
+              if not raw_hostnames:
+                  raise ValueError(
+                      "No DERP node hostnames were extracted; "
+                      "refusing to overwrite rule files"
+                  )
+
+              covered_hostnames = {
+                  hostname
+                  for hostname in raw_hostnames
+                  if is_covered_by_fixed_suffix(hostname)
+              }
+
+              retained_hostnames = (
+                  raw_hostnames - covered_hostnames
+              )
+
+              ipv4_sorted = sorted(
+                  ipv4_addresses,
+                  key=lambda value: int(
+                      ipaddress.ip_address(value)
+                  ),
+              )
+
+              ipv6_sorted = sorted(
+                  ipv6_addresses,
+                  key=lambda value: int(
+                      ipaddress.ip_address(value)
+                  ),
+              )
+
+              return (
+                  sorted(retained_hostnames),
+                  ipv4_sorted,
+                  ipv6_sorted,
+                  sorted(covered_hostnames),
+              )
+
+
+          def yaml_rule(rule: str) -> str:
+              """生成不带引号的 Clash YAML 规则项。"""
+
+              return f"  - {rule}"
+
+
+          def build_common_header(
+              retained_hostnames: list[str],
+              covered_hostnames: list[str],
+              ipv4s: list[str],
+              ipv6s: list[str],
+          ) -> list[str]:
+              """生成 Clash 和 Loon 共用的文件头注释。"""
+
+              total_hostnames = (
+                  len(retained_hostnames)
+                  + len(covered_hostnames)
+              )
+
+              return [
+                  "# Tailscale 分流规则",
+                  "# 自动生成，请勿手动修改。",
+                  "#",
+                  "# 规则来源：",
+                  (
+                      "#   1. Tailscale 官方 DERP map："
+                      f"{DERP_MAP_URL}"
+                  ),
+                  (
+                      "#      提取字段：Regions -> Nodes -> "
+                      "HostName / IPv4 / IPv6"
+                  ),
+                  (
+                      "#   2. 固定补充：Tailscale 域名后缀、"
+                      "进程名及私有地址段"
+                  ),
+                  "#",
+                  "# DERP 域名处理逻辑：",
+                  (
+                      "#   若 DERP 域名已经被固定的 "
+                      "DOMAIN-SUFFIX 规则覆盖，"
+                  ),
+                  (
+                      "#   则不再重复生成对应的 DOMAIN 规则。"
+                  ),
+                  (
+                      "#   固定域名后缀："
+                      + "、".join(FIXED_DOMAIN_SUFFIXES)
+                  ),
+                  "#",
+                  (
+                      "# DERP 节点统计："
+                      f"域名提取 {total_hostnames}，"
+                      f"固定后缀覆盖 {len(covered_hostnames)}，"
+                      f"最终保留 {len(retained_hostnames)}，"
+                      f"IPv4 {len(ipv4s)}，"
+                      f"IPv6 {len(ipv6s)}"
+                  ),
+                  (
+                      "# 未写入生成时间，避免源数据未变化时"
+                      "产生无意义提交。"
+                  ),
+              ]
+
+
+          def build_clash_content(
+              hostnames: list[str],
+              ipv4s: list[str],
+              ipv6s: list[str],
+              covered_hostnames: list[str],
+          ) -> str:
+              """生成 Clash/Mihomo classical rule-provider 文件。"""
+
+              lines = build_common_header(
+                  retained_hostnames=hostnames,
+                  covered_hostnames=covered_hostnames,
+                  ipv4s=ipv4s,
+                  ipv6s=ipv6s,
+              )
+
+              lines.extend([
+                  "",
+                  "payload:",
+                  (
+                      "  # 来源：Tailscale 官方 DERP map"
+                      "——未被固定后缀覆盖的节点域名"
+                  ),
+              ])
+
+              if hostnames:
+                  lines.extend(
+                      yaml_rule(
+                          f"DOMAIN,{hostname}"
+                      )
+                      for hostname in hostnames
+                  )
+              else:
+                  lines.append(
+                      "  # 当前没有需要单独添加的 DERP 域名"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "  # 来源：固定补充——"
+                      "Tailscale 域名后缀"
+                  ),
+              ])
+
+              lines.extend(
+                  yaml_rule(rule)
+                  for rule in MANUAL_DOMAIN_RULES
+              )
+
+              lines.extend([
+                  "",
+                  (
+                      "  # 来源：Tailscale 官方 DERP map"
+                      "——节点 IPv4"
+                  ),
+              ])
+
+              if ipv4s:
+                  lines.extend(
+                      yaml_rule(
+                          f"IP-CIDR,{address}/32,no-resolve"
+                      )
+                      for address in ipv4s
+                  )
+              else:
+                  lines.append(
+                      "  # 当前 DERP map 未提供节点 IPv4"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "  # 来源：Tailscale 官方 DERP map"
+                      "——节点 IPv6"
+                  ),
+              ])
+
+              if ipv6s:
+                  lines.extend(
+                      yaml_rule(
+                          f"IP-CIDR6,{address}/128,no-resolve"
+                      )
+                      for address in ipv6s
+                  )
+              else:
+                  lines.append(
+                      "  # 当前 DERP map 未提供节点 IPv6"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "  # 来源：固定补充——"
+                      "Tailscale 私有地址段"
+                  ),
+              ])
+
+              lines.extend(
+                  yaml_rule(rule)
+                  for rule in MANUAL_NETWORK_RULES
+              )
+
+              lines.extend([
+                  "",
+                  (
+                      "  # 来源：固定补充——"
+                      "Tailscale 进程名"
+                  ),
+              ])
+
+              lines.extend(
+                  yaml_rule(rule)
+                  for rule in MANUAL_PROCESS_RULES
+              )
+
+              return "\n".join(lines) + "\n"
+
+
+          def build_loon_content(
+              hostnames: list[str],
+              ipv4s: list[str],
+              ipv6s: list[str],
+              covered_hostnames: list[str],
+          ) -> str:
+              """生成 Loon 规则文件。"""
+
+              lines = build_common_header(
+                  retained_hostnames=hostnames,
+                  covered_hostnames=covered_hostnames,
+                  ipv4s=ipv4s,
+                  ipv6s=ipv6s,
+              )
+
+              lines.extend([
+                  "",
+                  (
+                      "# 来源：Tailscale 官方 DERP map"
+                      "——未被固定后缀覆盖的节点域名"
+                  ),
+              ])
+
+              if hostnames:
+                  lines.extend(
+                      f"DOMAIN,{hostname}"
+                      for hostname in hostnames
+                  )
+              else:
+                  lines.append(
+                      "# 当前没有需要单独添加的 DERP 域名"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "# 来源：固定补充——"
+                      "Tailscale 域名后缀"
+                  ),
+                  *MANUAL_DOMAIN_RULES,
+                  "",
+                  (
+                      "# 来源：Tailscale 官方 DERP map"
+                      "——节点 IPv4"
+                  ),
+              ])
+
+              if ipv4s:
+                  lines.extend(
+                      f"IP-CIDR,{address}/32,no-resolve"
+                      for address in ipv4s
+                  )
+              else:
+                  lines.append(
+                      "# 当前 DERP map 未提供节点 IPv4"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "# 来源：Tailscale 官方 DERP map"
+                      "——节点 IPv6"
+                  ),
+              ])
+
+              if ipv6s:
+                  lines.extend(
+                      f"IP-CIDR6,{address}/128,no-resolve"
+                      for address in ipv6s
+                  )
+              else:
+                  lines.append(
+                      "# 当前 DERP map 未提供节点 IPv6"
+                  )
+
+              lines.extend([
+                  "",
+                  (
+                      "# 来源：固定补充——"
+                      "Tailscale 私有地址段"
+                  ),
+                  *MANUAL_NETWORK_RULES,
+                  "",
+                  (
+                      "# 来源：固定补充——"
+                      "Tailscale 进程名"
+                  ),
+                  *MANUAL_PROCESS_RULES,
+              ])
+
+              return "\n".join(lines) + "\n"
+
+
+          def atomic_write(
+              path: Path,
+              content: str,
+          ) -> None:
+              """通过临时文件原子覆盖目标文件。"""
+
+              path.parent.mkdir(
+                  parents=True,
+                  exist_ok=True,
+              )
+
+              temporary_path = path.with_name(
+                  f".{path.name}.tmp"
+              )
+
+              temporary_path.write_text(
+                  content,
+                  encoding="utf-8",
+                  newline="\n",
+              )
+
+              os.replace(
+                  temporary_path,
+                  path,
+              )
+
+
+          derp_map = fetch_json(DERP_MAP_URL)
+
+          (
+              derp_hostnames,
+              derp_ipv4s,
+              derp_ipv6s,
+              covered_derp_hostnames,
+          ) = extract_derp_entries(derp_map)
+
+          atomic_write(
+              CLASH_OUTPUT,
+              build_clash_content(
+                  hostnames=derp_hostnames,
+                  ipv4s=derp_ipv4s,
+                  ipv6s=derp_ipv6s,
+                  covered_hostnames=covered_derp_hostnames,
+              ),
+          )
+
+          atomic_write(
+              LOON_OUTPUT,
+              build_loon_content(
+                  hostnames=derp_hostnames,
+                  ipv4s=derp_ipv4s,
+                  ipv6s=derp_ipv6s,
+                  covered_hostnames=covered_derp_hostnames,
+              ),
+          )
+
+          print(
+              "Generated Tailscale rules:"
+          )
+          print(
+              "  DERP hostnames extracted: "
+              f"{len(derp_hostnames) + len(covered_derp_hostnames)}"
+          )
+          print(
+              "  Hostnames covered by fixed suffixes: "
+              f"{len(covered_derp_hostnames)}"
+          )
+          print(
+              "  DERP hostname rules retained: "
+              f"{len(derp_hostnames)}"
+          )
+          print(
+              f"  DERP IPv4 addresses: {len(derp_ipv4s)}"
+          )
+          print(
+              f"  DERP IPv6 addresses: {len(derp_ipv6s)}"
+          )
+
+          if covered_derp_hostnames:
+              print(
+                  "Hostnames excluded because they are already "
+                  "covered by fixed DOMAIN-SUFFIX rules:"
+              )
+
+              for hostname in covered_derp_hostnames:
+                  print(f"  - {hostname}")
+          PY
+
+      - name: Commit changed rule files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RULE_FILES=(
+            "clash/Tailscale.yaml"
+            "loon/Tailscale.list"
+          )
+
+          if [[ -z "$(git status --porcelain -- "${RULE_FILES[@]}")" ]]; then
+            echo "Rule files have not changed; skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- "${RULE_FILES[@]}"
+
+          if git diff --cached --quiet; then
+            echo "No staged changes; skipping commit."
+            exit 0
+          fi
+
+          git commit -m "chore: generate Tailscale rules"
+          git -c rebase.autoStash=true pull --rebase origin main
+
+          git push origin \
+            "HEAD:${{ github.event.repository.default_branch }}"

@@ -1,0 +1,55 @@
+# Apple Pay official rules: automatically generated, do not edit.
+# Source (server): https://developer.apple.com/documentation/applepayontheweb/setting-up-your-server.md
+# Source (SDK): https://developer.apple.com/documentation/applepayontheweb/loading-the-latest-version-of-apple-pay-js.md
+# Production and sandbox gateways are separate; sandbox is for testing only.
+# Merchant domain-verification source IPs are inbound, not proxy destinations.
+# No DNS-resolved IPs, manual entries, inferred domains, or broad Apple prefixes.
+
+# ===== Production gateways =====
+DOMAIN,apple-pay-gateway.apple.com
+DOMAIN,cn-apple-pay-gateway.apple.com
+
+# ===== Production gateway IPv4 =====
+IP-CIDR,17.32.214.7/32,no-resolve
+IP-CIDR,17.33.192.38/32,no-resolve
+IP-CIDR,17.33.193.110/32,no-resolve
+IP-CIDR,17.33.194.239/32,no-resolve
+IP-CIDR,17.33.200.169/32,no-resolve
+IP-CIDR,17.33.201.101/32,no-resolve
+IP-CIDR,17.33.202.35/32,no-resolve
+IP-CIDR,17.141.128.7/32,no-resolve
+IP-CIDR,17.141.128.71/32,no-resolve
+IP-CIDR,17.141.128.135/32,no-resolve
+IP-CIDR,17.141.128.199/32,no-resolve
+IP-CIDR,17.141.129.12/32,no-resolve
+IP-CIDR,17.157.96.181/32,no-resolve
+IP-CIDR,17.171.78.7/32,no-resolve
+IP-CIDR,17.171.78.71/32,no-resolve
+IP-CIDR,17.171.78.135/32,no-resolve
+IP-CIDR,17.171.78.199/32,no-resolve
+IP-CIDR,17.171.79.12/32,no-resolve
+IP-CIDR,60.29.205.104/32,no-resolve
+IP-CIDR,60.29.205.106/32,no-resolve
+IP-CIDR,60.29.205.108/32,no-resolve
+IP-CIDR,101.230.204.232/32,no-resolve
+IP-CIDR,101.230.204.240/32,no-resolve
+IP-CIDR,101.230.204.242/32,no-resolve
+
+# ===== Sandbox gateways (testing only) =====
+DOMAIN,apple-pay-gateway-cert.apple.com
+DOMAIN,cn-apple-pay-gateway-cert.apple.com
+
+# ===== Sandbox gateway IPv4 (testing only) =====
+IP-CIDR,17.32.214.56/32,no-resolve
+IP-CIDR,17.33.192.145/32,no-resolve
+IP-CIDR,17.33.193.45/32,no-resolve
+IP-CIDR,17.33.194.218/32,no-resolve
+IP-CIDR,17.33.200.47/32,no-resolve
+IP-CIDR,17.33.201.105/32,no-resolve
+IP-CIDR,17.33.202.99/32,no-resolve
+IP-CIDR,17.171.85.7/32,no-resolve
+IP-CIDR,17.179.124.181/32,no-resolve
+IP-CIDR,101.230.204.235/32,no-resolve
+
+# ===== Apple Pay JS CDN =====
+DOMAIN,applepay.cdn-apple.com

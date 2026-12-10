@@ -1,0 +1,13 @@
+payload:
+  - DOMAIN-SUFFIX,bitwarden.com
+  - DOMAIN-KEYWORD,bitwarden
+  - DOMAIN-SUFFIX,cdn.jsdelivr.net
+  - DOMAIN-SUFFIX,eneba.com
+  - DOMAIN-KEYWORD,gopaytech
+  # VPS / 机场
+  - DOMAIN-KEYWORD,tagss.pro
+  - DOMAIN-SUFFIX,globalvm.top
+  # DNS 泄漏类
+  - DOMAIN-KEYWORD,ipleak
+  - DOMAIN-KEYWORD,dnsleak
+  - DOMAIN-KEYWORD,browserleak

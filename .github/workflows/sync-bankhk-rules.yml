@@ -1,0 +1,263 @@
+name: Sync BankHK Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 09:43 Asia/Taipei (01:43 UTC); 30 min after ApplePay and before Clash-to-Loon.
+    - cron: '43 1 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-bankhk-rules
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Sync BankHK rules (including manual domains)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import time
+          import urllib.request
+          from pathlib import Path
+          
+          SOURCE_URL = 'https://ruleset.isteed.cc/List/Clash/BankHK_HSBCHK.conf'
+          CLASH_PATH = Path('clash/BankHK.yaml')
+          LOON_PATH = Path('loon/BankHK.list')
+          MAX_BYTES = 64 * 1024
+          MIN_RULES = 5
+          ALLOWED_TYPES = {'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD'}
+          DOMAIN_RE = re.compile(
+              r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+'
+              r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+          )
+          ITEM_RE = re.compile(r'^\s+-\s+(.+?)\s*$')
+          
+          # ===== 手动添加域名（只需修改这里）=====
+          # 与原 clash/BankHK.yaml 手动区域完全一致。
+          # 支持 DOMAIN:、DOMAIN-SUFFIX:、DOMAIN-KEYWORD:；纯域名默认 DOMAIN-SUFFIX。
+          # 每种银行使用独立分组；Clash 与 Loon 均只在组标题添加注释。
+          MANUAL_DOMAINS = {
+              'HSBC HK': [
+                  'DOMAIN:mobile.eum-appdynamics.com',
+                  'DOMAIN:tags.tiqcdn.com',
+                  'DOMAIN:akamai.tiqcdn.com',
+                  'DOMAIN:c-hsbc.lytics.io',
+                  'DOMAIN:hsbc.edge.sdk.awswaf.com',
+                  'DOMAIN-SUFFIX:tealiumiq.com',
+                  'DOMAIN-SUFFIX:zimperium.com',
+                  'DOMAIN-SUFFIX:prod.ap-east-1.vam-hk.cloud1.vv1865.com',
+              ],
+              'MOX': [
+                  'DOMAIN-SUFFIX:mox.com',
+                  'DOMAIN-SUFFIX:moxbank.com',
+                  'DOMAIN-SUFFIX:prod-mox.com',
+              ],
+          }
+          # ===== 手动添加域名结束 =====
+          
+          def valid(rule_type, value):
+              if rule_type == 'DOMAIN-KEYWORD':
+                  return re.fullmatch(r'[a-z0-9_.-]+', value) is not None
+              return DOMAIN_RE.fullmatch(value) is not None
+          
+          def download():
+              request = urllib.request.Request(
+                  SOURCE_URL,
+                  headers={'User-Agent': 'BankHK-Rule-Sync/1.0', 'Accept': 'text/plain'},
+              )
+              last_error = None
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=25) as response:
+                          raw = response.read(MAX_BYTES + 1)
+                      if len(raw) > MAX_BYTES:
+                          raise ValueError('Upstream file exceeds allowed size')
+                      return raw.decode('utf-8-sig')
+                  except (OSError, UnicodeError) as exc:
+                      last_error = exc
+                      if attempt < 2:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f'Unable to fetch BankHK source: {last_error}')
+          
+          def parse_upstream(source, min_rules=MIN_RULES):
+              # Dedicated HSBC HK source, not the combined BankHK file.
+              # Never accept HTML/error pages or silently process unrelated banks.
+              if not isinstance(source, str) or len(source.encode('utf-8')) > MAX_BYTES or '\x00' in source:
+                  raise ValueError('Invalid or oversized upstream content')
+              lines = source.replace('\r\n', '\n').replace('\r', '\n').lstrip('\ufeff').splitlines()
+              if '# BankHK_HSBCHK' not in [line.strip() for line in lines]:
+                  raise ValueError('Upstream is not the dedicated BankHK_HSBCHK ruleset')
+              rules, seen = [], set()
+              for number, raw in enumerate(lines, 1):
+                  line = raw.strip()
+                  if not line or line.startswith('#'):
+                      continue
+                  parts = [item.strip() for item in line.split(',')]
+                  if len(parts) != 2:
+                      raise ValueError(f'Invalid upstream rule at line {number}: {line!r}')
+                  rule_type, value = parts[0].upper(), parts[1].lower()
+                  if rule_type not in ALLOWED_TYPES or not valid(rule_type, value):
+                      raise ValueError(f'Unsupported upstream rule at line {number}: {line!r}')
+                  rule = f'{rule_type},{value}'
+                  if rule not in seen:
+                      rules.append(rule)
+                      seen.add(rule)
+              if len(rules) < min_rules:
+                  raise ValueError(f'Only {len(rules)} HSBC HK rules, expected >= {min_rules}')
+              return rules
+
+          def parse_manual(groups, upstream_rules):
+              if not isinstance(groups, dict):
+                  raise ValueError('Manual domains must be brand-to-list dictionary')
+              seen, manual = set(), []
+              for brand, entries in groups.items():
+                  if (not isinstance(brand, str) or not brand.strip()
+                          or any(ch in brand for ch in '\r\n#')):
+                      raise ValueError(f'Invalid brand: {brand!r}')
+                  if not isinstance(entries, (list, tuple)):
+                      raise ValueError(f'Manual rules for {brand!r} must be a list')
+                  for entry in entries:
+                      if not isinstance(entry, str):
+                          raise ValueError(f'Invalid manual rule: {entry!r}')
+                      entry = entry.strip()
+                      if ':' in entry:
+                          rule_type, value = entry.split(':', 1)
+                          rule_type, value = rule_type.strip().upper(), value.strip().lower()
+                      else:
+                          rule_type, value = 'DOMAIN-SUFFIX', entry.lower()
+                      if rule_type not in ALLOWED_TYPES or not valid(rule_type, value):
+                          raise ValueError(f'Invalid manual rule for {brand}: {entry!r}')
+                      rule = f'{rule_type},{value}'
+                      if rule in seen:
+                          raise ValueError(f'Duplicate manual rule: {entry!r}')
+                      seen.add(rule)
+                      if rule in upstream_rules:
+                          print(f'Skipping upstream duplicate: {rule} ({brand})')
+                      else:
+                          manual.append((brand, rule))
+              return manual
+          
+          def render(source, groups=MANUAL_DOMAINS, min_rules=MIN_RULES):
+              upstream = parse_upstream(source, min_rules)
+              manual = parse_manual(groups, set(upstream))
+              header = [
+                  '# Generated by .github/workflows/sync-bankhk-rules.yml; do not edit manually.',
+                  f'# Source: {SOURCE_URL}',
+              ]
+              clash = header + ['payload:', '  # ========== HSBC HK (BankHK_HSBCHK) ==========']
+              loon = header + ['# ========== MetaCubeX category-bank-cn ==========']
+              for rule in upstream:
+                  clash.append('  - ' + rule)
+                  loon.append(rule)
+              clash += ['', '  # ========== 手动添加域名 ==========']
+              loon += ['', '# ========== 手动添加域名 ==========']
+              last_brand = None
+              for brand, rule in manual:
+                  if brand != last_brand:
+                      clash.append(f'  # {brand}')
+                      loon.append(f'# {brand}')
+                      last_brand = brand
+                  clash.append(f'  - {rule}')
+                  loon.append(rule)
+              clash_text, loon_text = '\n'.join(clash) + '\n', '\n'.join(loon) + '\n'
+              expected = len(upstream) + len(manual)
+              if sum(s.startswith('  - ') for s in clash_text.splitlines()) != expected:
+                  raise AssertionError('Clash rule count mismatch')
+              if sum(s.startswith(tuple(t + ',' for t in ALLOWED_TYPES))
+                     for s in loon_text.splitlines()) != expected:
+                  raise AssertionError('Loon rule count mismatch')
+              return clash_text, loon_text, len(upstream), len(manual)
+          
+          # 内置离线回归测试；不依赖额外的脚本或测试目录。
+          fixture = (
+              '# BankHK_HSBCHK\n'
+              'DOMAIN,secure.hsbc.com.hk\n'
+              'DOMAIN-SUFFIX,hsbc.com.hk\n'
+              'DOMAIN-KEYWORD,hsbc-login\n'
+              'DOMAIN,log.example.com\n'
+              'DOMAIN-SUFFIX,liveperson.net\n'
+          )
+          clash, loon, source_count, manual_count = render(
+              fixture, {'HSBC HK': ['DOMAIN-SUFFIX:zimperium.com']}, 5
+          )
+          assert (source_count, manual_count) == (5, 1)
+          assert '  - DOMAIN,secure.hsbc.com.hk\n' in clash
+          assert '  - DOMAIN-SUFFIX,hsbc.com.hk\n' in clash
+          assert '  - DOMAIN-KEYWORD,hsbc-login\n' in clash
+          assert '  # HSBC HK\n  - DOMAIN-SUFFIX,zimperium.com\n' in clash
+          assert 'DOMAIN-SUFFIX,zimperium.com\n' in loon
+          assert render(fixture, {'HSBC HK': ['DOMAIN-SUFFIX:hsbc.com.hk']}, 5)[3] == 0
+          assert render(fixture, {'HSBC HK': ['DOMAIN:example.com',
+                                             'DOMAIN-SUFFIX:example.com',
+                                             'DOMAIN-KEYWORD:example']}, 5)[3] == 3
+          assert render(fixture, {'HSBC HK': ['plain.example.com']}, 5)[3] == 1
+          for invalid_source in (
+              '<html>502 Bad Gateway</html>',
+              '# BankHK_HSBCHK\nDOMAIN-SUFFIX,hsbc.com.hk\n',
+              '# Unrelated Bank\nDOMAIN-SUFFIX,hsbc.com.hk\n',
+              fixture + 'IP-CIDR,192.0.2.0/24\n',
+              fixture + 'payload:\n',
+              fixture + 'DOMAIN,bad..domain\n',
+          ):
+              try:
+                  render(invalid_source, {}, 5)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid HSBC HK upstream source accepted')
+          for invalid_manual in (
+              ['DOMAIN:bad..example.com'], ['DOMAIN-KEYWORD:'],
+              ['DOMAIN-CIDR:192.0.2.0/24'],
+              ['DOMAIN:example.com', 'DOMAIN:example.com'],
+          ):
+              try:
+                  render(fixture, {'HSBC HK': invalid_manual}, 5)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError('Invalid manual rules accepted')
+          print('Embedded offline regression checks passed.')
+          
+          clash_text, loon_text, source_count, manual_count = render(download())
+          CLASH_PATH.parent.mkdir(parents=True, exist_ok=True)
+          LOON_PATH.parent.mkdir(parents=True, exist_ok=True)
+          CLASH_PATH.write_text(clash_text, encoding='utf-8', newline='\n')
+          LOON_PATH.write_text(loon_text, encoding='utf-8', newline='\n')
+          print(f'Synchronized {source_count} upstream rules and {manual_count} manual rules.')
+          PY
+
+      - name: Commit and push changed BankHK files
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(clash/BankHK.yaml loon/BankHK.list)
+          git diff --check -- "${targets[@]}"
+          git add -- "${targets[@]}"
+          if git diff --cached --quiet; then
+            echo "BankHK rules unchanged; no commit needed."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: sync HSBC HK bank rules'
+          git -c rebase.autoStash=true pull --rebase origin main
+          git push origin HEAD:main

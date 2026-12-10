@@ -1,0 +1,183 @@
+name: Generate Apple Pay Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 09:13 Asia/Taipei (01:13 UTC); CardNetwork follows via workflow_run.
+    - cron: '13 1 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: generate-applepay-rules
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Generate Apple Pay rules from official documentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from __future__ import annotations
+
+          import ipaddress
+          import os
+          import re
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          SOURCES = {
+              "Server": "https://developer.apple.com/documentation/applepayontheweb/setting-up-your-server.md",
+              "SDK": "https://developer.apple.com/documentation/applepayontheweb/loading-the-latest-version-of-apple-pay-js.md",
+          }
+          CLASH = Path("clash/ApplePay.yaml")
+          LOON = Path("loon/ApplePay.list")
+          IP_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}(?![\d/])")
+          HOST_RE = re.compile(r"(?m)^Domain\s*\n([a-z0-9.-]+)\s+\((Global|China Region)\)\s*$")
+
+          def download(label: str, url: str) -> str:
+              request = urllib.request.Request(url, headers={
+                  "User-Agent": "ApplePay-Rule-Generator/1.0 (GitHub Actions)",
+                  "Accept": "text/markdown, text/plain;q=0.9",
+              })
+              error = None
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=25) as response:
+                          if response.status != 200:
+                              raise ValueError(f"HTTP {response.status}")
+                          payload = response.read(256 * 1024 + 1)
+                      if not 100 <= len(payload) <= 256 * 1024:
+                          raise ValueError("Empty or oversized source")
+                      markdown = payload.decode("utf-8-sig")
+                      if "Apple Pay" not in markdown or "<html" in markdown[:500].lower():
+                          raise ValueError("Unexpected upstream document")
+                      return markdown
+                  except (OSError, UnicodeError, ValueError) as exc:
+                      error = exc
+                      if attempt < 2:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f"{label} fetch failed; rules left untouched: {error}")
+
+          def parse_listing(markdown: str, number: int, title: str) -> dict[str, set[str]]:
+              marker = re.search(rf"(?m)^Listing {number}\. {re.escape(title)}\.\s*$", markdown)
+              if not marker:
+                  raise ValueError(f"Official Listing {number} not found")
+              fence = re.escape(chr(96) * 3)
+              code = re.search(r"(?s)" + fence + r"other\s*\n(.*?)\n" + fence,
+                               markdown[marker.end():])
+              if not code:
+                  raise ValueError(f"Official Listing {number} code block not found")
+              body = code.group(1)
+              matches = list(HOST_RE.finditer(body))
+              if len(matches) < 2:
+                  raise ValueError(f"Listing {number}: missing regional gateways")
+              results = {}
+              for i, match in enumerate(matches):
+                  host = match.group(1).lower()
+                  if not host.endswith(".apple.com") or "apple-pay-gateway" not in host or host in results:
+                      raise ValueError(f"Invalid or duplicate gateway: {host}")
+                  end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+                  cidrs = {
+                      str(ipaddress.ip_network(item, strict=True))
+                      for item in IP_RE.findall(body[match.end():end])
+                  }
+                  if not cidrs or any(ipaddress.ip_network(x).version != 4 for x in cidrs):
+                      raise ValueError(f"Missing or invalid CIDRs: {host}")
+                  results[host] = cidrs
+              return results
+
+          def ordered_cidrs(groups: dict[str, set[str]]) -> list[str]:
+              return sorted({ip for ips in groups.values() for ip in ips},
+                            key=lambda ip: (int(ipaddress.ip_network(ip).network_address),
+                                            ipaddress.ip_network(ip).prefixlen))
+
+          server = download("Apple Pay server", SOURCES["Server"])
+          sdk = download("Apple Pay JS", SOURCES["SDK"])
+          prod = parse_listing(server, 1, "Apple Pay IP addresses and domain names for production")
+          test = parse_listing(server, 2, "Apple Pay IP addresses and domain names for testing (development sandbox)")
+          if not {"apple-pay-gateway.apple.com", "cn-apple-pay-gateway.apple.com"} <= prod.keys():
+              raise ValueError("Production gateways are missing")
+          if not {"apple-pay-gateway-cert.apple.com", "cn-apple-pay-gateway-cert.apple.com"} <= test.keys():
+              raise ValueError("Sandbox gateways are missing")
+          prod_ip, test_ip = ordered_cidrs(prod), ordered_cidrs(test)
+          if len(prod_ip) < 15 or len(test_ip) < 5:
+              raise ValueError("Official gateway CIDR list unexpectedly short")
+          cdn = {
+              host.lower() for host in re.findall(
+                  r'https://([a-z0-9.-]+)/jsapi/[^\s"<>]+/apple-pay-sdk\.js', sdk, flags=re.I
+              )
+          }
+          if not cdn or any(not h.endswith(".cdn-apple.com") or "applepay" not in h for h in cdn):
+              raise ValueError("Official Apple Pay JS CDN not found")
+          groups = [
+              ("Production gateways", [f"DOMAIN,{x}" for x in sorted(prod)]),
+              ("Production gateway IPv4", [f"IP-CIDR,{x},no-resolve" for x in prod_ip]),
+              ("Sandbox gateways (testing only)", [f"DOMAIN,{x}" for x in sorted(test)]),
+              ("Sandbox gateway IPv4 (testing only)", [f"IP-CIDR,{x},no-resolve" for x in test_ip]),
+              ("Apple Pay JS CDN", [f"DOMAIN,{x}" for x in sorted(cdn)]),
+          ]
+          header = [
+              "# Apple Pay official rules: automatically generated, do not edit.",
+              f"# Source (server): {SOURCES['Server']}",
+              f"# Source (SDK): {SOURCES['SDK']}",
+              "# Production and sandbox gateways are separate; sandbox is for testing only.",
+              "# Merchant domain-verification source IPs are inbound, not proxy destinations.",
+              "# No DNS-resolved IPs, manual entries, inferred domains, or broad Apple prefixes.",
+          ]
+          clash, loon = header + ["", "payload:"], list(header)
+          total = 0
+          for label, rules in groups:
+              clash.extend(["", f"  # ===== {label} ====="])
+              loon.extend(["", f"# ===== {label} ====="])
+              for rule in rules:
+                  clash.append("  - " + rule)
+                  loon.append(rule)
+              total += len(rules)
+          clash_text = "\n".join(clash).rstrip() + "\n"
+          loon_text = "\n".join(loon).rstrip() + "\n"
+          if total < 35 or clash_text.count("\n  - ") != total:
+              raise ValueError("Apple Pay output rule count invalid")
+          if sum(x.startswith(("DOMAIN,", "IP-CIDR,")) for x in loon_text.splitlines()) != total:
+              raise ValueError("Loon rule count invalid")
+          # Validate both outputs before replacing either. Fetch failure writes nothing.
+          for path, content in ((CLASH, clash_text), (LOON, loon_text)):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              tmp = path.with_name(f".{path.name}.tmp")
+              tmp.write_text(content, encoding="utf-8", newline="\n")
+              os.replace(tmp, path)
+          print(f"Apple Pay: production IPv4={len(prod_ip)}, sandbox IPv4={len(test_ip)}, CDN={len(cdn)}, total={total}")
+          PY
+
+      - name: Commit updated rules, if any
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(clash/ApplePay.yaml loon/ApplePay.list)
+          git diff --check -- "${targets[@]}"
+          git add -- "${targets[@]}"
+          if git diff --cached --quiet; then
+            echo "ApplePay rules unchanged."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: refresh official Apple Pay rules'
+          # Other generated/normalized tracked files may still be dirty.
+          # Preserve those local changes without including them in this commit.
+          echo 'Worktree status before rebase (diagnostic only):'
+          git status --short
+          git -c rebase.autoStash=true pull --rebase origin main
+          git push origin HEAD:main
