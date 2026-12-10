@@ -1,0 +1,532 @@
+name: Convert Clash to Loon Rules
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 10:43 Asia/Taipei (02:43 UTC).
+    - cron: "43 2 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: convert-clash-to-loon-rules
+  cancel-in-progress: false
+
+env:
+  OUTPUT_DIR: loon
+  SOURCE_FILES: |
+    [
+      "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/ChinaMax/ChinaMax.yaml",
+      "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/AppleAI/AppleAI.yaml",
+      "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/GlobalDNS/GlobalDNS.yaml",
+      "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/ChinaDNS/ChinaDNS.yaml",
+      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-cn.yaml",
+      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple@cn.yaml",
+      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/microsoft@cn.yaml",
+      "clash/Proxy_Kong.yaml",
+      "clash/Reject_Kong.yaml"
+    ]
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Convert Clash yaml rules to Loon list rules
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import ipaddress
+          import urllib.request
+          from pathlib import Path
+          from urllib.parse import urlparse, unquote
+
+          output_dir = Path(os.environ["OUTPUT_DIR"].strip().strip("/"))
+          source_files = json.loads(os.environ["SOURCE_FILES"])
+
+          output_dir.mkdir(parents=True, exist_ok=True)
+
+          # Clash rule type -> Loon rule type
+          # Loon 远程规则集一般不带策略字段，所以 DIRECT / PROXY / REJECT 等会被丢弃
+          TYPE_MAP = {
+              # Domain
+              "DOMAIN": "DOMAIN",
+              "DOMAIN-SUFFIX": "DOMAIN-SUFFIX",
+              "DOMAIN-KEYWORD": "DOMAIN-KEYWORD",
+              "DOMAIN-REGEX": "DOMAIN-REGEX",
+              "DOMAIN-WILDCARD": "DOMAIN-WILDCARD",
+
+              # IP
+              "IP-CIDR": "IP-CIDR",
+              "IP-CIDR6": "IP-CIDR6",
+              "GEOIP": "GEOIP",
+              "IP-ASN": "IP-ASN",
+
+              # Other common rule types
+              "USER-AGENT": "USER-AGENT",
+              "URL-REGEX": "URL-REGEX",
+              "PROCESS-NAME": "PROCESS-NAME",
+              "PROCESS-PATH": "PROCESS-PATH",
+
+              # Clash 常见写法 DST-PORT，Loon/Surge 系常见写法 DEST-PORT
+              "DST-PORT": "DEST-PORT",
+              "DEST-PORT": "DEST-PORT",
+
+              "PROTOCOL": "PROTOCOL",
+          }
+
+          # 不适合直接放进 Loon 远程 rule-set 的 Clash 规则，跳过但不报错
+          UNSUPPORTED_RULE_TYPES = {
+              "MATCH",
+              "FINAL",
+              "RULE-SET",
+              "GEOSITE",
+              "AND",
+              "OR",
+              "NOT",
+              "SUB-RULE",
+              "NETWORK",
+              "IN-PORT",
+              "IN-TYPE",
+              "SRC-PORT",
+              "SRC-IP-CIDR",
+              "SRC-IP-ASN",
+              "UID",
+              "PROCESS-PATH-REGEX",
+          }
+
+          def is_remote_source(source: str) -> bool:
+              scheme = urlparse(source).scheme.lower()
+              return scheme in {"http", "https"}
+
+          def read_source_text(source: str) -> str:
+              if is_remote_source(source):
+                  req = urllib.request.Request(
+                      source,
+                      headers={
+                          "User-Agent": "GitHub-Actions-Clash-To-Loon-Converter"
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      charset = resp.headers.get_content_charset() or "utf-8"
+                      return resp.read().decode(charset, errors="replace")
+
+              repo_root = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+              source_path = Path(source)
+
+              if source_path.is_absolute():
+                  raise ValueError(
+                      f"Local source must be a repository-relative path: {source}"
+                  )
+
+              source_path = (repo_root / source_path).resolve()
+
+              try:
+                  source_path.relative_to(repo_root)
+              except ValueError as exc:
+                  raise ValueError(
+                      f"Local source escapes repository root: {source}"
+                  ) from exc
+
+              if not source_path.is_file():
+                  raise FileNotFoundError(
+                      f"Local source file does not exist: {source}"
+                  )
+
+              return source_path.read_text(encoding="utf-8-sig", errors="replace")
+
+          def output_name_from_source(source: str) -> str:
+              if is_remote_source(source):
+                  source_path = unquote(urlparse(source).path)
+                  name = Path(source_path).name
+              else:
+                  name = Path(source).name
+
+              if not name:
+                  raise ValueError(
+                      f"Cannot determine output filename from source: {source}"
+                  )
+
+              name = re.sub(r"\.(ya?ml|txt|list)$", "", name, flags=re.I)
+              return f"{name}.list"
+
+          def strip_inline_comment(s: str) -> str:
+              quote = None
+              escaped = False
+
+              for i, ch in enumerate(s):
+                  if quote:
+                      if escaped:
+                          escaped = False
+                      elif ch == "\\":
+                          escaped = True
+                      elif ch == quote:
+                          quote = None
+                  else:
+                      if ch in ("'", '"'):
+                          quote = ch
+                      elif ch == "#":
+                          return s[:i]
+
+              return s
+
+          def strip_outer_quotes(s: str) -> str:
+              s = s.strip()
+
+              changed = True
+              while changed and len(s) >= 2:
+                  changed = False
+                  if s[0] == s[-1] and s[0] in ("'", '"'):
+                      s = s[1:-1].strip()
+                      changed = True
+
+              return s
+
+          def split_top_level_csv(s: str):
+              fields = []
+              buf = []
+
+              quote = None
+              escaped = False
+              paren = 0
+              bracket = 0
+              brace = 0
+
+              for ch in s:
+                  if quote:
+                      buf.append(ch)
+
+                      if escaped:
+                          escaped = False
+                      elif ch == "\\":
+                          escaped = True
+                      elif ch == quote:
+                          quote = None
+
+                      continue
+
+                  if ch in ("'", '"'):
+                      quote = ch
+                      buf.append(ch)
+                  elif ch == "(":
+                      paren += 1
+                      buf.append(ch)
+                  elif ch == ")":
+                      paren = max(paren - 1, 0)
+                      buf.append(ch)
+                  elif ch == "[":
+                      bracket += 1
+                      buf.append(ch)
+                  elif ch == "]":
+                      bracket = max(bracket - 1, 0)
+                      buf.append(ch)
+                  elif ch == "{":
+                      brace += 1
+                      buf.append(ch)
+                  elif ch == "}":
+                      brace = max(brace - 1, 0)
+                      buf.append(ch)
+                  elif ch == "," and paren == 0 and bracket == 0 and brace == 0:
+                      fields.append(strip_outer_quotes("".join(buf).strip()))
+                      buf = []
+                  else:
+                      buf.append(ch)
+
+              fields.append(strip_outer_quotes("".join(buf).strip()))
+              return fields
+
+          def is_cidr(value: str):
+              try:
+                  network = ipaddress.ip_network(value, strict=False)
+                  return "IP-CIDR6" if network.version == 6 else "IP-CIDR"
+              except ValueError:
+                  return None
+
+          def normalize_value(rule_type: str, value: str) -> str:
+              value = strip_outer_quotes(value).strip()
+
+              if rule_type in {
+                  "DOMAIN",
+                  "DOMAIN-SUFFIX",
+                  "DOMAIN-KEYWORD",
+                  "DOMAIN-REGEX",
+                  "DOMAIN-WILDCARD",
+              }:
+                  value = value.rstrip(".")
+
+                  if value.startswith("+."):
+                      value = value[2:]
+
+                  if rule_type == "DOMAIN-SUFFIX":
+                      if value.startswith("*."):
+                          value = value[2:]
+                      elif value.startswith("."):
+                          value = value[1:]
+
+              return value.strip()
+
+          def infer_from_single_value(value: str):
+              value = strip_outer_quotes(value).strip()
+
+              if not value:
+                  return None
+
+              low = value.lower()
+
+              prefix_map = [
+                  ("full:", "DOMAIN"),
+                  ("domain:", "DOMAIN-SUFFIX"),
+                  ("suffix:", "DOMAIN-SUFFIX"),
+                  ("keyword:", "DOMAIN-KEYWORD"),
+                  ("regexp:", "DOMAIN-REGEX"),
+                  ("regex:", "DOMAIN-REGEX"),
+              ]
+
+              for prefix, rule_type in prefix_map:
+                  if low.startswith(prefix):
+                      actual_value = value[len(prefix):].strip()
+                      actual_value = normalize_value(rule_type, actual_value)
+
+                      if actual_value:
+                          return f"{rule_type},{actual_value}"
+
+                      return None
+
+              cidr_type = is_cidr(value)
+              if cidr_type:
+                  return f"{cidr_type},{value}"
+
+              if value.startswith("+."):
+                  domain = value[2:].strip().rstrip(".")
+                  return f"DOMAIN-SUFFIX,{domain}" if domain else None
+
+              if value.startswith("*."):
+                  domain = value[2:].strip().rstrip(".")
+                  return f"DOMAIN-SUFFIX,{domain}" if domain else None
+
+              if value.startswith("."):
+                  domain = value[1:].strip().rstrip(".")
+                  return f"DOMAIN-SUFFIX,{domain}" if domain else None
+
+              if "*" in value:
+                  domain = value.strip().rstrip(".")
+                  return f"DOMAIN-WILDCARD,{domain}" if domain else None
+
+              # behavior: domain 里的裸域名，保守按精确 DOMAIN 输出，避免扩大匹配范围
+              if "." in value and " " not in value:
+                  domain = value.strip().rstrip(".")
+                  return f"DOMAIN,{domain}" if domain else None
+
+              return None
+
+          def convert_item_to_loon(item: str, stats: dict):
+              item = strip_inline_comment(item).strip()
+              item = strip_outer_quotes(item)
+
+              if not item or item.startswith("#"):
+                  return None
+
+              fields = split_top_level_csv(item)
+
+              if not fields:
+                  return None
+
+              first = fields[0].strip().upper()
+
+              # behavior: domain / ipcidr 这类没有 DOMAIN、IP-CIDR 前缀的规则
+              if len(fields) == 1:
+                  result = infer_from_single_value(fields[0])
+
+                  if result:
+                      stats["converted_inferred"] += 1
+                  else:
+                      stats["skipped_unknown"] += 1
+
+                  return result
+
+              # Clash 复杂规则跳过，不影响其他规则转换
+              if first in UNSUPPORTED_RULE_TYPES:
+                  stats["skipped_unsupported"][first] = stats["skipped_unsupported"].get(first, 0) + 1
+                  return None
+
+              if first not in TYPE_MAP:
+                  stats["skipped_unknown_types"][first] = stats["skipped_unknown_types"].get(first, 0) + 1
+                  return None
+
+              loon_type = TYPE_MAP[first]
+
+              if len(fields) < 2:
+                  stats["skipped_empty"] += 1
+                  return None
+
+              value = normalize_value(loon_type, fields[1])
+
+              if not value:
+                  stats["skipped_empty"] += 1
+                  return None
+
+              output = f"{loon_type},{value}"
+
+              # 只保留 no-resolve；丢弃 DIRECT / PROXY / REJECT 等策略字段
+              if any(field.strip().lower() == "no-resolve" for field in fields[2:]):
+                  if loon_type in {"IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN"}:
+                      output += ",no-resolve"
+
+              stats["converted_typed"] += 1
+              return output
+
+          def extract_header_and_rule_lines(text: str):
+              lines = text.splitlines()
+
+              section_start = None
+
+              for i, line in enumerate(lines):
+                  if re.match(r"^\s*(payload|rules)\s*:", line):
+                      section_start = i + 1
+                      break
+
+              header_lines = []
+
+              if section_start is None:
+                  rule_start = 0
+
+                  for i, line in enumerate(lines):
+                      stripped = line.strip()
+
+                      if stripped.startswith("#") or stripped == "":
+                          header_lines.append(line.rstrip())
+                          rule_start = i + 1
+                      else:
+                          break
+
+                  rule_lines = lines[rule_start:]
+              else:
+                  prefix_lines = lines[:section_start - 1]
+
+                  for line in prefix_lines:
+                      stripped = line.strip()
+
+                      if stripped.startswith("#") or stripped == "":
+                          header_lines.append(line.rstrip())
+
+                  rule_lines = lines[section_start:]
+
+              while header_lines and header_lines[-1].strip() == "":
+                  header_lines.pop()
+
+              return header_lines, rule_lines
+
+          def convert_clash_to_loon(text: str):
+              header_lines, rule_lines = extract_header_and_rule_lines(text)
+
+              stats = {
+                  "converted_typed": 0,
+                  "converted_inferred": 0,
+                  "skipped_empty": 0,
+                  "skipped_unknown": 0,
+                  "skipped_unsupported": {},
+                  "skipped_unknown_types": {},
+              }
+
+              loon_rules = []
+              seen = set()
+
+              for raw_line in rule_lines:
+                  stripped = raw_line.strip()
+
+                  if not stripped or stripped.startswith("#"):
+                      continue
+
+                  no_comment = strip_inline_comment(stripped).strip()
+
+                  if not no_comment:
+                      continue
+
+                  if no_comment.startswith("-"):
+                      item = no_comment[1:].strip()
+                  else:
+                      # 兼容非 YAML 的纯文本 list 格式
+                      item = no_comment
+
+                  if not item or item.startswith("#"):
+                      continue
+
+                  result = convert_item_to_loon(item, stats)
+
+                  if result and result not in seen:
+                      loon_rules.append(result)
+                      seen.add(result)
+
+              output_lines = []
+
+              if header_lines:
+                  output_lines.extend(header_lines)
+                  output_lines.append("")
+
+              output_lines.extend(loon_rules)
+
+              return "\n".join(output_lines).rstrip() + "\n", stats
+
+          failed = False
+
+          for source in source_files:
+              try:
+                  print(f"Converting: {source}")
+
+                  source_text = read_source_text(source)
+                  converted_text, stats = convert_clash_to_loon(source_text)
+
+                  output_file = output_dir / output_name_from_source(source)
+                  output_file.write_text(converted_text, encoding="utf-8", newline="\n")
+
+                  rule_count = sum(
+                      1
+                      for line in converted_text.splitlines()
+                      if line and not line.startswith("#")
+                  )
+
+                  print(f"Generated: {output_file}")
+                  print(f"Rules: {rule_count}")
+                  print(f"Stats: {json.dumps(stats, ensure_ascii=False)}")
+
+              except Exception as e:
+                  failed = True
+                  print(f"ERROR: failed to convert {source}: {e}", file=sys.stderr)
+
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Commit and push changes
+        shell: bash
+        run: |
+          if [ -z "$(git status --porcelain "$OUTPUT_DIR")" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add "$OUTPUT_DIR"
+
+          if git diff --cached --quiet --exit-code; then
+            echo "No staged changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Update Loon rule lists"
+          git -c rebase.autoStash=true pull --rebase origin main
+          git push origin HEAD:main
