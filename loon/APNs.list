@@ -1,4 +1,5 @@
-# https://support.apple.com/en-us/102266
+#https://support.apple.com/en-us/102266
+
 DOMAIN,identity.apple.com
 DOMAIN-SUFFIX,akadns.net
 DOMAIN-SUFFIX,push.apple.com

@@ -1,24 +1,10 @@
-# NAME: AppleAI
-# UPDATED: 2026-12-10
-
-# Official - Private Cloud Compute
 DOMAIN,apple-relay.cloudflare.com
 DOMAIN,apple-relay.fastly-edge.com
 DOMAIN,cp4.cloudflare.com
-
-# Official - Apple Intelligence Extensions
 DOMAIN,apple-relay.apple.com
-
-# Additional Relay Endpoints
 DOMAIN,apple-relay.mask.apple-dns.net
 DOMAIN,apple-relay.akamaized.net
-
-# Regional Eligibility
 DOMAIN,gspe1-ssl.ls.apple.com
-
-# PCC Authentication and Inference
 DOMAIN-SUFFIX,issuer.apple.com
 DOMAIN,ropes.apple.com
-
-# Photo Clean Up - Experimental
 DOMAIN,ss-cleanup-proxy-prod.us-east-1m.app.apple.com
