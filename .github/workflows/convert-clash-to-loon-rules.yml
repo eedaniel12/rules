@@ -21,6 +21,8 @@ env:
       "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/GlobalDNS/GlobalDNS.yaml",
       "https://raw.githubusercontent.com/Accademia/Additional_Rule_For_Clash/refs/heads/main/ChinaDNS/ChinaDNS.yaml",
       "clash/Proxy_Kong.yaml",
+      "clash/APNs.yaml",
+      "clash/AppleAI.yaml",
       "clash/Reject_Kong.yaml"
     ]
 
