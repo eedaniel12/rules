@@ -5,10 +5,6 @@ on:
   schedule:
     # 09:13 Asia/Taipei (01:13 UTC), including official Apple Pay refresh.
     - cron: '13 1 * * *'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/sync-cardnetwork-rules.yml'
 
 permissions:
   contents: write
