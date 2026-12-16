@@ -22,6 +22,7 @@ env:
       "clash/APNs.yaml",
       "clash/AppleAI.yaml",
       "clash/Proxy_Kong.yaml",
+      "clash/Copilot.yaml",
       "clash/Reject_Kong.yaml"
     ]
 
