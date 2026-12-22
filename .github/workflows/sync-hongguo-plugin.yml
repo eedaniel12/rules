@@ -1,0 +1,261 @@
+name: Sync HongGuo Loon Plugin
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 11:13 Asia/Taipei (03:13 UTC).
+    - cron: '13 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-hongguo-plugin
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install YAML parser
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+
+      - name: Download and convert Stash override
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          # Use the GitHub Raw origin rather than a potentially stale CDN cache.
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+            --max-filesize 65536 --proto '=https' --proto-redir '=https' \
+            --output "$tmpdir/HongGuo.stoverride" \
+            'https://raw.githubusercontent.com/your98k/Rule-Hub/main/Stash/HongGuo.stoverride'
+
+          python3 - "$tmpdir/HongGuo.stoverride" "$tmpdir/HongGuo.plugin" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          import yaml
+          from yaml.nodes import MappingNode, ScalarNode, SequenceNode
+
+          METADATA = {
+              "name": "name",
+              "desc": "desc",
+              "author": "author",
+              "homepage": "homepage",
+              "icon": "icon",
+              "category": "tag",
+              "date": "date",
+              "version": None,
+          }
+          ALLOWED_TYPES = {"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"}
+          LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+          KEYWORD = re.compile(r"[A-Za-z0-9_.-]+")
+          MAX_BYTES = 65536
+
+
+          def convert(source):
+              if not source or len(source.encode("utf-8")) > MAX_BYTES:
+                  raise ValueError("Empty or oversized upstream file")
+
+              root = yaml.compose(source, Loader=yaml.SafeLoader)
+              if not isinstance(root, MappingNode) or root.flow_style:
+                  raise ValueError("Expected a block YAML mapping")
+              fields = {}
+              for key, value in root.value:
+                  if not isinstance(key, ScalarNode) or key.tag != "tag:yaml.org,2002:str":
+                      raise ValueError("Invalid top-level key")
+                  if key.value in fields:
+                      raise ValueError(f"Duplicate YAML key: {key.value}")
+                  fields[key.value] = (key, value)
+              expected = set(METADATA) | {"rules"}
+              if set(fields) != expected:
+                  raise ValueError(f"Unsupported or missing fields: {set(fields) ^ expected}")
+
+              header = []
+              for key, loon_key in METADATA.items():
+                  node = fields[key][1]
+                  if not isinstance(node, ScalarNode) or node.tag not in {
+                      "tag:yaml.org,2002:str", "tag:yaml.org,2002:timestamp",
+                      "tag:yaml.org,2002:int", "tag:yaml.org,2002:float",
+                  }:
+                      raise ValueError(f"Invalid metadata: {key}")
+                  value = node.value
+                  if not value.strip() or any(ord(c) < 32 for c in value) or value != value.strip():
+                      raise ValueError(f"Invalid metadata: {key}")
+                  if loon_key is None:
+                      header.append(f"# version = {value}")
+                  else:
+                      header.append(f"#!{loon_key} = {value}")
+
+              key, seq = fields["rules"]
+              if not isinstance(seq, SequenceNode) or seq.flow_style or not seq.value:
+                  raise ValueError("Expected a nonempty block rules list")
+              if len(source.splitlines()) <= key.start_mark.line:
+                  raise ValueError("Missing rules section")
+              lines = source.splitlines()
+              if lines[key.start_mark.line].strip() != "rules:":
+                  raise ValueError("Unsupported rules header")
+              if key.start_mark.line != max(k.start_mark.line for k, _ in fields.values()):
+                  raise ValueError("Expected rules to be the final top-level section")
+
+              rules = []
+              rule_by_line = {}
+              for node in seq.value:
+                  if (
+                      not isinstance(node, ScalarNode)
+                      or node.tag != "tag:yaml.org,2002:str"
+                      or node.start_mark.line != node.end_mark.line
+                      or node.start_mark.line in rule_by_line
+                  ):
+                      raise ValueError("Unsupported rule item")
+                  value = node.value
+                  parts = value.split(",")
+                  if len(parts) != 3 or parts[0] not in ALLOWED_TYPES or parts[2] != "REJECT":
+                      raise ValueError(f"Unsupported rule: {value}")
+                  kind, target, _ = parts
+                  if kind == "DOMAIN-KEYWORD":
+                      valid = KEYWORD.fullmatch(target) and any(c.isalnum() for c in target)
+                  else:
+                      valid = len(target) <= 253 and all(LABEL.fullmatch(x) for x in target.split("."))
+                  if not valid:
+                      raise ValueError(f"Invalid rule target: {target}")
+                  rules.append(value)
+                  rule_by_line[node.start_mark.line] = (node, value)
+
+              body = []
+              rendered_rules = []
+              for i in range(key.start_mark.line + 1, len(lines)):
+                  line = lines[i]
+                  if not line.strip():
+                      body.append("")
+                  elif line.lstrip().startswith("#"):
+                      body.append(line.lstrip().rstrip())
+                  elif i in rule_by_line:
+                      node, value = rule_by_line[i]
+                      prefix = line[:node.start_mark.column]
+                      suffix = line[node.end_mark.column:]
+                      if not re.fullmatch(r" *- +", prefix) or suffix.strip():
+                          raise ValueError(f"Unsupported list syntax on line {i + 1}")
+                      body.append(value)
+                      rendered_rules.append(value)
+                  else:
+                      raise ValueError(f"Unrecognized rules section line {i + 1}")
+
+              if rendered_rules != rules:
+                  raise ValueError("Rule sequence changed during conversion")
+
+              result = "\n".join(header + ["", "[Rule]"] + body).rstrip("\n") + "\n"
+              return result, rules
+
+
+          def self_test():
+              fixture = (
+                  "name: 'Example'\n"
+                  "desc: 'Ad blocking'\n"
+                  "author: 'Author'\n"
+                  "homepage: https://example.com\n"
+                  "icon: https://example.com/icon.png\n"
+                  "category: 'Ads'\n"
+                  "date: '2026-10-20'\n"
+                  "version: '1.6.0'\n"
+                  "\nrules:\n"
+                  "  # Keep comment\n"
+                  "  - DOMAIN-SUFFIX,example.com,REJECT\n"
+                  "\n"
+                  "  - DOMAIN-KEYWORD,ad-sign,REJECT\n"
+              )
+              expected = (
+                  "#!name = Example\n"
+                  "#!desc = Ad blocking\n"
+                  "#!author = Author\n"
+                  "#!homepage = https://example.com\n"
+                  "#!icon = https://example.com/icon.png\n"
+                  "#!tag = Ads\n"
+                  "#!date = 2026-10-20\n"
+                  "# version = 1.6.0\n"
+                  "\n[Rule]\n"
+                  "# Keep comment\n"
+                  "DOMAIN-SUFFIX,example.com,REJECT\n"
+                  "\n"
+                  "DOMAIN-KEYWORD,ad-sign,REJECT\n"
+              )
+              output, rules = convert(fixture)
+              assert output == expected and len(rules) == 2
+              assert convert(fixture.replace(
+                  "  - DOMAIN-KEYWORD,ad-sign,REJECT\n",
+                  "  - 'DOMAIN,new.example.com,REJECT'\n"
+                  "  - DOMAIN-KEYWORD,ad-sign,REJECT\n"
+              ))[1] == [rules[0], "DOMAIN,new.example.com,REJECT", rules[1]]
+              assert convert(fixture.replace(
+                  "  - DOMAIN-KEYWORD,ad-sign,REJECT\n", ""
+              ))[1] == rules[:1]
+              assert convert(fixture + "  - DOMAIN-KEYWORD,ad-sign,REJECT\n")[1] == rules + [rules[1]]
+              for invalid in (
+                  "",
+                  "<html>Not found</html>",
+                  fixture.split("rules:")[0] + "rules: []\n",
+                  fixture.replace("author: 'Author'\n", ""),
+                  fixture.replace("author: 'Author'\n", "author: 'Author'\nauthor: 'Other'\n"),
+                  fixture + "http:\n  script: []\n",
+                  fixture.replace("DOMAIN-SUFFIX,example.com,REJECT", "DOMAIN-SUFFIX,bad..com,REJECT"),
+                  fixture.replace("DOMAIN-SUFFIX,example.com,REJECT", "DOMAIN-SUFFIX,example.com,DIRECT"),
+                  fixture.replace("DOMAIN-SUFFIX,example.com,REJECT", "IP-CIDR,192.0.2.0/24,REJECT"),
+                  fixture.replace("  - DOMAIN-KEYWORD,ad-sign,REJECT\n", "  - [DOMAIN, example.com, REJECT]\n"),
+                  fixture.replace("  - DOMAIN-KEYWORD,ad-sign,REJECT\n", "  - DOMAIN-KEYWORD,ad-sign\n"),
+              ):
+                  try:
+                      convert(invalid)
+                  except (ValueError, yaml.YAMLError):
+                      pass
+                  else:
+                      raise AssertionError(f"Invalid fixture accepted: {invalid!r}")
+              print("Offline conversion regression checks passed.")
+
+
+          if __name__ == "__main__":
+              self_test()
+              source = Path(sys.argv[1]).read_text(encoding="utf-8-sig")
+              plugin, rules = convert(source)
+              Path(sys.argv[2]).write_text(plugin, encoding="utf-8", newline="\n")
+              print(f"Converted {len(rules)} rules without changing their order or contents.")
+          PY
+
+          if cmp -s "$tmpdir/HongGuo.plugin" loon/HongGuo.plugin; then
+            echo "HongGuo plugin unchanged."
+          else
+            install -m 644 "$tmpdir/HongGuo.plugin" loon/HongGuo.plugin
+          fi
+
+      - name: Commit and push changed HongGuo plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          target=loon/HongGuo.plugin
+          git diff --check -- "$target"
+          git add -- "$target"
+          if git diff --cached --quiet; then
+            echo "HongGuo plugin unchanged; no commit needed."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: sync HongGuo Loon plugin'
+          git -c rebase.autoStash=true pull --rebase origin main
+          git push origin HEAD:main
