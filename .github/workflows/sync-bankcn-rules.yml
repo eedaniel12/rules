@@ -49,6 +49,8 @@ jobs:
               r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+'
               r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
           )
+          # Single-label suffixes are valid for registered brand TLDs (e.g. .citic).
+          LABEL_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
           ITEM_RE = re.compile(r'^\s+-\s+(.+?)\s*$')
           
           # ===== 手动添加域名（只需修改这里）=====
@@ -85,6 +87,8 @@ jobs:
           def valid(rule_type, value):
               if rule_type == 'DOMAIN-KEYWORD':
                   return re.fullmatch(r'[a-z0-9_.-]+', value) is not None
+              if rule_type == 'DOMAIN-SUFFIX' and LABEL_RE.fullmatch(value):
+                  return True
               return DOMAIN_RE.fullmatch(value) is not None
           
           def download():
@@ -222,8 +226,21 @@ jobs:
                                                  'DOMAIN-SUFFIX:example.com',
                                                  'DOMAIN-KEYWORD:example']}, 4)[3] == 3
           assert render(fixture, {'Example Bank': ['plain.example.com']}, 4)[3] == 1
+          # A domain suffix may consist of a single DNS label (including IDN A-labels).
+          tld_fixture = 'payload:\n' + ''.join(
+              f'  - +.{tld}\n' for tld in ('citic', 'icbc', 'xn--fiq64b')
+          )
+          tld_clash, tld_loon, tld_count, _ = render(tld_fixture, {}, 3)
+          assert tld_count == 3
+          for tld in ('citic', 'icbc', 'xn--fiq64b'):
+              assert f'  - DOMAIN-SUFFIX,{tld}\n' in tld_clash
+              assert f'DOMAIN-SUFFIX,{tld}\n' in tld_loon
           for invalid_source in (
               '<html>502 Bad Gateway</html>',
+              'payload:\n  - +.-citic\n',
+              'payload:\n  - +.citic-\n',
+              'payload:\n  - +.bad..example\n',
+              'payload:\n  - full:citic\n',
               'payload:\n  - +.abchina.com\n  - *.unsupported.cn\n',
               'payload:\n  - +.abchina.com\n  unsupported: data\n',
           ):
